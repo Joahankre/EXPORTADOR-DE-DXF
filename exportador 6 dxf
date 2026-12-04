@@ -1,0 +1,2310 @@
+Imports Inventor
+Imports System
+Imports System.IO
+Imports System.Text
+Imports System.Globalization
+Imports System.Collections.Generic
+Imports System.Windows.Forms
+
+
+'=========================================================
+' PONTO 2D - SUBSTITUI SYSTEM.DRAWING.POINTF
+'=========================================================
+
+Public Structure Ponto2D
+    Public X As Double
+    Public Y As Double
+
+    Public Sub New(ByVal xValor As Double, ByVal yValor As Double)
+        X = xValor
+        Y = yValor
+    End Sub
+End Structure
+
+
+'=========================================================
+' EXPORTADOR DXF EM LOTE - INVENTOR 2020
+'
+' EXPORTACAO:
+' 1 - EXPORTACAO ORIGINAL
+' 2 - EDGE.CALCULATESTROKES
+' 3 - CURVE EVALUATOR
+'
+' TEXTOS:
+' - Proximos a margem inferior
+' - Preferencia pelo lado esquerdo
+' - Uma coluna com cinco textos
+' - Verifica contorno externo e contornos internos
+'
+' UNIDADE DXF: mm
+' TOLERANCIA: 0.01 mm
+'=========================================================
+
+Sub Main()
+
+    Dim oDoc As DrawingDocument =
+        TryCast(ThisApplication.ActiveDocument, DrawingDocument)
+
+    If oDoc Is Nothing Then
+        MessageBox.Show("Este não é um documento de desenho.")
+        Return
+    End If
+
+    '=====================================================
+    ' FORMULARIO DE SELECAO DE FOLHAS
+    '=====================================================
+
+    Dim frmSelecao As New System.Windows.Forms.Form With {
+        .Text = "Selecione as folhas para exportar DXF",
+        .Width = 600,
+        .Height = 620,
+        .StartPosition = FormStartPosition.CenterScreen,
+        .FormBorderStyle = FormBorderStyle.Sizable
+    }
+
+    Dim lblInstrucao As New System.Windows.Forms.Label With {
+        .Text = "Digite o prefixo e clique em 'Filtrar':",
+        .Top = 10,
+        .Left = 10,
+        .Width = 560
+    }
+    frmSelecao.Controls.Add(lblInstrucao)
+
+    Dim txtPrefixo As New System.Windows.Forms.TextBox With {
+        .Top = 35,
+        .Left = 10,
+        .Width = 400
+    }
+    frmSelecao.Controls.Add(txtPrefixo)
+
+    Dim btnFiltrar As New System.Windows.Forms.Button With {
+        .Text = "Filtrar",
+        .Top = 33,
+        .Left = 420,
+        .Width = 150
+    }
+    frmSelecao.Controls.Add(btnFiltrar)
+
+    Dim lstFolhas As New System.Windows.Forms.CheckedListBox With {
+        .Top = 70,
+        .Left = 10,
+        .Width = 560,
+        .Height = 360,
+        .CheckOnClick = True,
+        .Anchor = AnchorStyles.Top Or AnchorStyles.Bottom Or AnchorStyles.Left Or AnchorStyles.Right
+    }
+    frmSelecao.Controls.Add(lstFolhas)
+
+    Dim btnSelecionarTodos As New System.Windows.Forms.Button With {
+        .Text = "Selecionar Todos",
+        .Top = 440,
+        .Left = 10,
+        .Width = 270,
+        .Height = 30
+    }
+    frmSelecao.Controls.Add(btnSelecionarTodos)
+
+    Dim btnDesmarcarTodos As New System.Windows.Forms.Button With {
+        .Text = "Desmarcar Todos",
+        .Top = 440,
+        .Left = 300,
+        .Width = 270,
+        .Height = 30
+    }
+    frmSelecao.Controls.Add(btnDesmarcarTodos)
+
+    Dim btnOk As New System.Windows.Forms.Button With {
+        .Text = "Confirmar",
+        .Top = 480,
+        .Left = 10,
+        .Width = 560,
+        .Height = 30
+    }
+    frmSelecao.Controls.Add(btnOk)
+
+    '=====================================================
+    ' ATUALIZAR LISTA DE FOLHAS
+    '=====================================================
+
+    Dim SubAtualizarLista As Action = Sub()
+
+        Dim prefixo As String = txtPrefixo.Text.Trim()
+
+        lstFolhas.Items.Clear()
+
+        For Each oSheet As Sheet In oDoc.Sheets
+
+            If oSheet.DrawingViews.Count > 0 AndAlso
+               oSheet.Name.StartsWith(
+                   prefixo,
+                   StringComparison.OrdinalIgnoreCase) Then
+
+                lstFolhas.Items.Add(oSheet.Name)
+
+            End If
+
+        Next
+
+    End Sub
+
+    AddHandler btnFiltrar.Click, Sub()
+
+        SubAtualizarLista()
+
+        If lstFolhas.Items.Count = 0 Then
+            MessageBox.Show(
+                "Nenhuma folha encontrada com o prefixo '" &
+                txtPrefixo.Text.Trim() & "'.",
+                "Aviso")
+        End If
+
+    End Sub
+
+    AddHandler btnSelecionarTodos.Click, Sub()
+
+        For i As Integer = 0 To lstFolhas.Items.Count - 1
+            lstFolhas.SetItemChecked(i, True)
+        Next
+
+    End Sub
+
+    AddHandler btnDesmarcarTodos.Click, Sub()
+
+        For i As Integer = 0 To lstFolhas.Items.Count - 1
+            lstFolhas.SetItemChecked(i, False)
+        Next
+
+    End Sub
+
+    AddHandler btnOk.Click, Sub()
+
+        If lstFolhas.CheckedItems.Count = 0 Then
+            MessageBox.Show("Selecione ao menos uma folha.", "Aviso")
+            Return
+        End If
+
+        frmSelecao.DialogResult = DialogResult.OK
+        frmSelecao.Close()
+
+    End Sub
+
+    SubAtualizarLista()
+
+    If frmSelecao.ShowDialog() <> DialogResult.OK Then
+        Return
+    End If
+
+    '=====================================================
+    ' COLETAR FOLHAS SELECIONADAS
+    '=====================================================
+
+    Dim folhasSelecionadas As New List(Of String)
+
+    For Each item In lstFolhas.CheckedItems
+        folhasSelecionadas.Add(item.ToString())
+    Next
+
+    '=====================================================
+    ' SELECIONAR PASTA DE DESTINO
+    '=====================================================
+
+    Dim pastaDestino As String = SelecionarPasta()
+
+    If String.IsNullOrEmpty(pastaDestino) Then
+        MessageBox.Show("Exportação cancelada pelo usuário.")
+        Return
+    End If
+
+    '=====================================================
+    ' LER KEYWORDS DO DESENHO
+    '=====================================================
+
+    Dim prefixoCliente As String = ""
+
+    Try
+        prefixoCliente = iProperties.Value("Summary", "Keywords")
+    Catch
+        prefixoCliente = ""
+    End Try
+
+    prefixoCliente = Trim(prefixoCliente)
+
+    If prefixoCliente = "" Then
+
+        MessageBox.Show(
+            "O iProperty 'Keywords' do desenho está vazio." &
+            vbCrLf &
+            "Preencha antes de exportar os DXFs.",
+            "Aviso")
+
+        Return
+
+    End If
+
+    '=====================================================
+    ' COLETAR ARQUIVOS SHEET METAL
+    '=====================================================
+
+    Dim listaSheetMetal As New List(Of String)
+
+    For Each drawSheet As Sheet In oDoc.Sheets
+
+        If Not folhasSelecionadas.Contains(drawSheet.Name) Then
+            Continue For
+        End If
+
+        For Each drawView As DrawingView In drawSheet.DrawingViews
+
+            Dim refDoc As Document = Nothing
+
+            Try
+                refDoc =
+                    drawView.ReferencedDocumentDescriptor.ReferencedDocument
+            Catch
+                Continue For
+            End Try
+
+            If refDoc IsNot Nothing AndAlso
+               refDoc.DocumentType = DocumentTypeEnum.kPartDocumentObject Then
+
+                If refDoc.DocumentSubType.DocumentSubTypeID =
+                   "{9C464203-9BAE-11D3-8BAD-0060B0CE6BB4}" Then
+
+                    Dim caminho As String = refDoc.FullFileName
+
+                    If Not listaSheetMetal.Contains(caminho) Then
+                        listaSheetMetal.Add(caminho)
+                    End If
+
+                End If
+
+            End If
+
+        Next
+
+    Next
+
+    If listaSheetMetal.Count = 0 Then
+        MessageBox.Show(
+            "Nenhuma peça Sheet Metal encontrada nas folhas selecionadas.")
+        Return
+    End If
+
+    '=====================================================
+    ' CONTADORES GERAIS
+    '=====================================================
+
+    Dim TotalExportados As Integer = 0
+    Dim TotalErros As Integer = 0
+    Dim TotalCalculateStrokes As Integer = 0
+    Dim TotalCurveEvaluator As Integer = 0
+
+    Dim RelatorioGeral As New StringBuilder
+
+    '=====================================================
+    ' PROCESSAR ARQUIVOS SHEET METAL
+    '=====================================================
+
+    For Each caminhoSM As String In listaSheetMetal
+
+        Dim partDoc As PartDocument = Nothing
+
+        Try
+
+            '-------------------------------------------------
+            ' ABRIR DOCUMENTO
+            '-------------------------------------------------
+
+            partDoc =
+                CType(ThisApplication.Documents.Open(caminhoSM, True),
+                      PartDocument)
+
+            partDoc.Activate()
+
+            Dim smDef As SheetMetalComponentDefinition =
+                TryCast(partDoc.ComponentDefinition,
+                        SheetMetalComponentDefinition)
+
+            If smDef Is Nothing Then
+
+                MessageBox.Show(
+                    "O arquivo " & partDoc.DisplayName &
+                    " não é um componente Sheet Metal.")
+
+                partDoc.Close(False)
+                Continue For
+
+            End If
+
+            '-------------------------------------------------
+            ' ABRIR OU EDITAR FLAT PATTERN
+            '-------------------------------------------------
+
+            If Not smDef.HasFlatPattern Then
+                smDef.Unfold()
+            Else
+                smDef.FlatPattern.Edit()
+            End If
+
+            ThisApplication.ActiveView.Fit()
+
+            '-------------------------------------------------
+            ' SELECIONAR FACE DO FLAT PATTERN
+            '-------------------------------------------------
+
+            ThisApplication.StatusBarText =
+                "Selecione a face do Flat Pattern para exportar como DXF"
+
+            Dim entidadeSelecionada As Object = Nothing
+
+            Try
+
+                entidadeSelecionada =
+                    ThisApplication.CommandManager.Pick(
+                        SelectionFilterEnum.kPartFaceFilter,
+                        "Clique na face do Flat Pattern para exportar para DXF")
+
+            Catch
+
+                MessageBox.Show(
+                    "Seleção cancelada. Pulando esta peça.")
+
+                partDoc.Close(False)
+                Continue For
+
+            End Try
+
+            If entidadeSelecionada Is Nothing Then
+
+                MessageBox.Show(
+                    "Nenhuma face foi selecionada. Pulando esta peça.")
+
+                partDoc.Close(False)
+                Continue For
+
+            End If
+
+            Dim faceSelecionada As Inventor.Face =
+                TryCast(entidadeSelecionada, Inventor.Face)
+
+            If faceSelecionada Is Nothing Then
+
+                MessageBox.Show(
+                    "A entidade selecionada não é uma face válida.")
+
+                partDoc.Close(False)
+                Continue For
+
+            End If
+
+            If faceSelecionada.SurfaceType <>
+               SurfaceTypeEnum.kPlaneSurface Then
+
+                MessageBox.Show(
+                    "A face selecionada não é plana.")
+
+                partDoc.Close(False)
+                Continue For
+
+            End If
+
+            '-------------------------------------------------
+            ' MANTER A FACE SELECIONADA NO DOCUMENTO
+            '-------------------------------------------------
+
+            partDoc.SelectSet.Clear()
+            partDoc.SelectSet.Select(faceSelecionada)
+
+            '=================================================
+            ' IDENTIFICAR FOLHA CORRESPONDENTE
+            '=================================================
+
+            Dim sheetName As String = "000"
+
+            For Each drawSheet As Sheet In oDoc.Sheets
+
+                If Not folhasSelecionadas.Contains(drawSheet.Name) Then
+                    Continue For
+                End If
+
+                For Each drawView As DrawingView In drawSheet.DrawingViews
+
+                    Dim refDoc As Document = Nothing
+
+                    Try
+                        refDoc =
+                            drawView.ReferencedDocumentDescriptor.ReferencedDocument
+                    Catch
+                    End Try
+
+                    If refDoc IsNot Nothing AndAlso
+                       refDoc.FullFileName = caminhoSM Then
+
+                        sheetName = drawSheet.Name
+                        Exit For
+
+                    End If
+
+                Next
+
+                If sheetName <> "000" Then
+                    Exit For
+                End If
+
+            Next
+
+            '=================================================
+            ' NUMERO DA PAGINA
+            '=================================================
+
+            Dim pageNumber As String = "000"
+
+            If sheetName.Contains(":") Then
+
+                pageNumber =
+                    sheetName.Substring(
+                        sheetName.LastIndexOf(":") + 1).PadLeft(3, "0"c)
+
+            Else
+
+                pageNumber = "001"
+
+            End If
+
+            '=================================================
+            ' QUANTIDADE PERSONALIZADA
+            '=================================================
+
+            Dim qtdePersonalizada As String = "001"
+
+            Try
+
+                qtdePersonalizada =
+                    partDoc.PropertySets.Item(
+                        "User Defined Properties").Item(
+                        "QTDE PERSONALIZADA").Value.ToString()
+
+            Catch
+            End Try
+
+            Dim formattedQtde As String =
+                qtdePersonalizada.PadLeft(3, "0"c) & "X"
+
+            '=================================================
+            ' ESPESSURA
+            '=================================================
+
+            Dim thickness As String = " "
+
+            Try
+
+                thickness =
+                    partDoc.PropertySets.Item(
+                        "User Defined Properties").Item(
+                        "Thickness").Value.ToString()
+
+            Catch
+                thickness = "0.00"
+            End Try
+
+            Dim formattedThickness As String =
+                thickness.Replace(" mm", " ").Trim()
+
+            '=================================================
+            ' MONTAR NOME FINAL
+            '=================================================
+
+            Dim nomeFinal As String =
+                prefixoCliente & "-" &
+                pageNumber & "-#" &
+                formattedThickness & "-" &
+                formattedQtde & ".dxf"
+
+            nomeFinal = nomeFinal.Replace(" ", "_")
+
+            '=================================================
+            ' OBTER MATERIAL NATIVO
+            '=================================================
+
+            Dim nomeMaterial As String = "SEM_MATERIAL"
+
+            Try
+
+                nomeMaterial =
+                    partDoc.ComponentDefinition.Material.Name.Trim()
+
+            Catch
+                nomeMaterial = "SEM_MATERIAL"
+            End Try
+
+            If String.IsNullOrWhiteSpace(nomeMaterial) Then
+                nomeMaterial = "SEM_MATERIAL"
+            End If
+
+            '=================================================
+            ' CRIAR PASTA DO MATERIAL
+            '=================================================
+
+            For Each caractere As Char In
+                System.IO.Path.GetInvalidFileNameChars()
+
+                nomeMaterial =
+                    nomeMaterial.Replace(caractere, "_"c)
+
+            Next
+
+            Dim pastaMaterial As String =
+                System.IO.Path.Combine(pastaDestino, nomeMaterial)
+
+            System.IO.Directory.CreateDirectory(pastaMaterial)
+
+            '=================================================
+            ' CAMINHO FINAL DO DXF
+            '=================================================
+
+            Dim caminhoCompletoDXF As String =
+                System.IO.Path.Combine(pastaMaterial, nomeFinal)
+
+            '=================================================
+            ' EXPORTAR FACE PELO NOSSO EXPORTADOR
+            ' SUBSTITUI O COMANDO NATIVO GEOMTODOXFCOMMAND
+            '=================================================
+
+            Dim RecuperadasCalculateStrokes As Integer = 0
+            Dim RecuperadasCurveEvaluator As Integer = 0
+            Dim Erros As Integer = 0
+
+            Dim Relatorio As New StringBuilder
+            Dim AvisoTexto As String = ""
+
+            ProcessFace(
+                faceSelecionada,
+                caminhoCompletoDXF,
+                0.01,
+                RecuperadasCalculateStrokes,
+                RecuperadasCurveEvaluator,
+                Erros,
+                Relatorio,
+                AvisoTexto)
+
+            '=================================================
+            ' ATUALIZAR CONTADORES
+            '=================================================
+
+            TotalCalculateStrokes += RecuperadasCalculateStrokes
+            TotalCurveEvaluator += RecuperadasCurveEvaluator
+            TotalErros += Erros
+
+            If Erros = 0 Then
+                TotalExportados += 1
+            Else
+                TotalExportados += 1
+                RelatorioGeral.AppendLine(
+                    "Arquivo: " & nomeFinal)
+
+                RelatorioGeral.AppendLine(
+                    Relatorio.ToString())
+            End If
+
+            '=================================================
+            ' RESULTADO DA EXPORTACAO
+            '=================================================
+
+            Dim Resultado As String =
+                "DXF exportado:" & vbCrLf &
+                caminhoCompletoDXF & vbCrLf & vbCrLf &
+                "Recuperadas com CalculateStrokes: " &
+                RecuperadasCalculateStrokes & vbCrLf &
+                "Recuperadas com CurveEvaluator: " &
+                RecuperadasCurveEvaluator & vbCrLf &
+                "Arestas não exportadas: " & Erros
+
+            If AvisoTexto <> "" Then
+                Resultado &= vbCrLf & vbCrLf & AvisoTexto
+            Else
+                Resultado &= vbCrLf & vbCrLf &
+                    "Textos posicionados com sucesso."
+            End If
+
+            If Erros > 0 Then
+                Resultado &= vbCrLf & vbCrLf & Relatorio.ToString()
+            End If
+
+            MessageBox.Show(Resultado, "Exportação DXF")
+
+            ThisApplication.StatusBarText =
+                "DXF exportado: " & nomeFinal
+
+            '-------------------------------------------------
+            ' FECHAR DOCUMENTO
+            '-------------------------------------------------
+
+            partDoc.Close(True)
+            partDoc = Nothing
+
+        Catch ex As Exception
+
+            TotalErros += 1
+
+            MessageBox.Show(
+                "Erro ao processar: " & caminhoSM &
+                vbCrLf & ex.Message,
+                "Erro")
+
+            Try
+                If partDoc IsNot Nothing Then
+                    partDoc.Close(False)
+                End If
+            Catch
+            End Try
+
+        End Try
+
+    Next
+
+    '=====================================================
+    ' RESULTADO FINAL
+    '=====================================================
+
+    Dim ResumoFinal As String =
+        "Exportação DXF concluída." & vbCrLf & vbCrLf &
+        "Arquivos exportados: " & TotalExportados & vbCrLf &
+        "Arestas recuperadas com CalculateStrokes: " &
+        TotalCalculateStrokes & vbCrLf &
+        "Arestas recuperadas com CurveEvaluator: " &
+        TotalCurveEvaluator & vbCrLf &
+        "Erros: " & TotalErros
+
+    If RelatorioGeral.Length > 0 Then
+        ResumoFinal &= vbCrLf & vbCrLf &
+            RelatorioGeral.ToString()
+    End If
+
+    MessageBox.Show(ResumoFinal, "Concluído")
+
+End Sub
+
+
+'=========================================================
+' SELECIONAR PASTA DE DESTINO
+'=========================================================
+
+Function SelecionarPasta() As String
+
+    Dim pastaSelecionada As String = ""
+
+    Try
+
+        Dim dialog As New System.Windows.Forms.FolderBrowserDialog()
+
+        dialog.Description =
+            "Selecione a pasta para salvar os arquivos DXF"
+
+        dialog.ShowNewFolderButton = True
+
+        Dim pastaInicial As String = ""
+
+        Try
+            pastaInicial =
+                System.IO.Path.GetDirectoryName(ThisDoc.PathAndFileName)
+        Catch
+            pastaInicial = ""
+        End Try
+
+        If System.IO.Directory.Exists(pastaInicial) Then
+            dialog.SelectedPath = pastaInicial
+        End If
+
+        If dialog.ShowDialog() =
+           System.Windows.Forms.DialogResult.OK Then
+
+            pastaSelecionada = dialog.SelectedPath
+
+        End If
+
+    Catch ex As Exception
+
+        MessageBox.Show(
+            "Erro ao selecionar pasta: " & ex.Message)
+
+    End Try
+
+    Return pastaSelecionada
+
+End Function
+
+
+'=========================================================
+' PROCESSAMENTO DA FACE
+'=========================================================
+
+Sub ProcessFace(
+    oFace As Inventor.Face,
+    DXF_FileName As String,
+    ToleranciaMM As Double,
+    ByRef RecuperadasCalculateStrokes As Integer,
+    ByRef RecuperadasCurveEvaluator As Integer,
+    ByRef Erros As Integer,
+    Relatorio As StringBuilder,
+    ByRef AvisoTexto As String)
+
+    Using File As New StreamWriter(
+        DXF_FileName, False, Encoding.ASCII)
+
+        DXFHeader(File)
+        DXFCreateLayers(File)
+
+        For Each oEL As Inventor.EdgeLoop In oFace.EdgeLoops
+
+            Dim LayerName As String
+
+            If oEL.IsOuterEdgeLoop Then
+                LayerName = "CUT_OUTER"
+            Else
+                LayerName = "CUT_INNER"
+            End If
+
+            For Each oEdge As Inventor.Edge In oEL.Edges
+
+                Dim Metodo As String = ""
+                Dim ErroAresta As String = ""
+
+                Dim Conteudo As String =
+                    ExportarArestaSegura(
+                        oEdge,
+                        LayerName,
+                        ToleranciaMM,
+                        Metodo,
+                        ErroAresta)
+
+                If Conteudo IsNot Nothing Then
+
+                    File.Write(Conteudo)
+
+                    Select Case Metodo
+
+                        Case "CALCULATE STROKES"
+                            RecuperadasCalculateStrokes += 1
+
+                        Case "CURVE EVALUATOR"
+                            RecuperadasCurveEvaluator += 1
+
+                    End Select
+
+                Else
+
+                    Erros += 1
+
+                    Relatorio.AppendLine(
+                        "FALHA: " &
+                        oEdge.GeometryType.ToString() &
+                        " - " & ErroAresta)
+
+                End If
+
+            Next
+
+        Next
+
+        InserirTextosNaParteInferior(
+            oFace,
+            File,
+            ToleranciaMM,
+            AvisoTexto)
+
+        DXFFooter(File)
+
+    End Using
+
+End Sub
+
+
+'=========================================================
+' GERENCIADOR DAS TRES TENTATIVAS
+'=========================================================
+
+Function ExportarArestaSegura(
+    oEdge As Inventor.Edge,
+    LayerName As String,
+    ToleranciaMM As Double,
+    ByRef Metodo As String,
+    ByRef ErroAresta As String) As String
+
+    Metodo = ""
+    ErroAresta = ""
+
+    '-----------------------------------------------------
+    ' TENTATIVA 1 - ORIGINAL
+    '-----------------------------------------------------
+
+    Try
+
+        Using Buffer As New MemoryStream()
+
+            Using Escritor As New StreamWriter(
+                Buffer, Encoding.ASCII)
+
+                ExportarArestaOriginal(
+                    oEdge,
+                    LayerName,
+                    Escritor)
+
+                Escritor.Flush()
+
+                Metodo = "ORIGINAL"
+
+                Return Encoding.ASCII.GetString(
+                    Buffer.ToArray())
+
+            End Using
+
+        End Using
+
+    Catch exOriginal As Exception
+
+        ErroAresta =
+            "Original: " & exOriginal.Message
+
+    End Try
+
+    '-----------------------------------------------------
+    ' TENTATIVA 2 - CALCULATESTROKES
+    '-----------------------------------------------------
+
+    Try
+
+        Using Buffer As New MemoryStream()
+
+            Using Escritor As New StreamWriter(
+                Buffer, Encoding.ASCII)
+
+                ConverterArestaCalculateStrokes(
+                    oEdge,
+                    LayerName,
+                    Escritor,
+                    ToleranciaMM)
+
+                Escritor.Flush()
+
+                Metodo = "CALCULATE STROKES"
+
+                Return Encoding.ASCII.GetString(
+                    Buffer.ToArray())
+
+            End Using
+
+        End Using
+
+    Catch exCalculateStrokes As Exception
+
+        ErroAresta &= vbCrLf &
+            "CalculateStrokes: " &
+            exCalculateStrokes.Message
+
+    End Try
+
+    '-----------------------------------------------------
+    ' TENTATIVA 3 - CURVE EVALUATOR
+    '-----------------------------------------------------
+
+    Try
+
+        Using Buffer As New MemoryStream()
+
+            Using Escritor As New StreamWriter(
+                Buffer, Encoding.ASCII)
+
+                ConverterArestaCurveEvaluator(
+                    oEdge,
+                    LayerName,
+                    Escritor,
+                    ToleranciaMM)
+
+                Escritor.Flush()
+
+                Metodo = "CURVE EVALUATOR"
+
+                Return Encoding.ASCII.GetString(
+                    Buffer.ToArray())
+
+            End Using
+
+        End Using
+
+    Catch exCurveEvaluator As Exception
+
+        ErroAresta &= vbCrLf &
+            "CurveEvaluator: " &
+            exCurveEvaluator.Message
+
+    End Try
+
+    Return Nothing
+
+End Function
+
+
+'=========================================================
+' EXPORTACAO ORIGINAL
+'=========================================================
+
+Sub ExportarArestaOriginal(
+    oEdge As Inventor.Edge,
+    LayerName As String,
+    File As StreamWriter)
+
+    Select Case oEdge.GeometryType
+
+        Case CurveTypeEnum.kLineCurve,
+             CurveTypeEnum.kLineSegmentCurve
+
+            WriteDXFLine(oEdge, LayerName, File)
+
+        Case CurveTypeEnum.kCircularArcCurve
+
+            WriteDXFArc(oEdge, LayerName, File)
+
+        Case CurveTypeEnum.kCircleCurve
+
+            WriteDXFCircle(oEdge, LayerName, File)
+
+        Case Else
+
+            Throw New Exception(
+                "Tipo de geometria nao tratado pela exportacao original.")
+
+    End Select
+
+End Sub
+
+
+'=========================================================
+' METODO 2 - EDGE.CALCULATESTROKES
+'=========================================================
+
+Sub ConverterArestaCalculateStrokes(
+    oEdge As Inventor.Edge,
+    LayerName As String,
+    File As StreamWriter,
+    ToleranciaMM As Double)
+
+    Dim lVertexCount As Long = 0
+    Dim lSegmentCount As Long = 0
+
+    Dim adVertexCoords() As Double = {}
+    Dim alVertexIndices() As Integer = {}
+
+    Dim ToleranciaCM As Double =
+        ToleranciaMM / 10.0
+
+    oEdge.CalculateStrokes(
+        ToleranciaCM,
+        lVertexCount,
+        lSegmentCount,
+        adVertexCoords,
+        alVertexIndices)
+
+    If lVertexCount < 2 Then
+        Throw New Exception(
+            "CalculateStrokes nao retornou vertices suficientes.")
+    End If
+
+    If adVertexCoords Is Nothing Then
+        Throw New Exception(
+            "CalculateStrokes nao retornou coordenadas.")
+    End If
+
+    If adVertexCoords.Length < lVertexCount * 3 Then
+        Throw New Exception(
+            "CalculateStrokes retornou coordenadas incompletas.")
+    End If
+
+    EscreverStrokesComoLinhas(
+        oEdge,
+        CInt(lVertexCount),
+        adVertexCoords,
+        LayerName,
+        File)
+
+End Sub
+
+
+'=========================================================
+' METODO 3 - CURVE EVALUATOR
+'=========================================================
+
+Sub ConverterArestaCurveEvaluator(
+    oEdge As Inventor.Edge,
+    LayerName As String,
+    File As StreamWriter,
+    ToleranciaMM As Double)
+
+    Dim oEvaluator As Inventor.CurveEvaluator =
+        oEdge.Evaluator
+
+    Dim ParamMin As Double = 0
+    Dim ParamMax As Double = 0
+
+    oEvaluator.GetParamExtents(
+        ParamMin,
+        ParamMax)
+
+    If ParamMax <= ParamMin Then
+        Throw New Exception(
+            "Intervalo parametrico invalido.")
+    End If
+
+    Dim ToleranciaCM As Double =
+        ToleranciaMM / 10.0
+
+    Dim VertexCount As Integer = 0
+    Dim VertexCoordinates() As Double = Nothing
+
+    oEvaluator.GetStrokes(
+        ParamMin,
+        ParamMax,
+        ToleranciaCM,
+        VertexCount,
+        VertexCoordinates)
+
+    If VertexCount < 2 Then
+        Throw New Exception(
+            "CurveEvaluator nao gerou pontos suficientes.")
+    End If
+
+    If VertexCoordinates Is Nothing Then
+        Throw New Exception(
+            "CurveEvaluator nao retornou coordenadas.")
+    End If
+
+    If VertexCoordinates.Length < VertexCount * 3 Then
+        Throw New Exception(
+            "CurveEvaluator retornou coordenadas incompletas.")
+    End If
+
+    EscreverStrokesComoLinhas(
+        oEdge,
+        VertexCount,
+        VertexCoordinates,
+        LayerName,
+        File)
+
+End Sub
+
+
+'=========================================================
+' GRAVAR STROKES COMO LINHAS DXF
+'=========================================================
+
+Sub EscreverStrokesComoLinhas(
+    oEdge As Inventor.Edge,
+    VertexCount As Integer,
+    VertexCoordinates() As Double,
+    LayerName As String,
+    File As StreamWriter)
+
+    If VertexCount < 2 Then
+        Throw New Exception(
+            "Quantidade de vertices insuficiente.")
+    End If
+
+    Dim PInicial As Inventor.Point =
+        oEdge.StartVertex.Point
+
+    Dim PFinal As Inventor.Point =
+        oEdge.StopVertex.Point
+
+    Dim UltimoIndice As Integer =
+        (VertexCount - 1) * 3
+
+    Dim DistInicio As Double =
+        Distancia3D(
+            VertexCoordinates(0),
+            VertexCoordinates(1),
+            VertexCoordinates(2),
+            PInicial.X,
+            PInicial.Y,
+            PInicial.Z)
+
+    Dim DistFinal As Double =
+        Distancia3D(
+            VertexCoordinates(UltimoIndice),
+            VertexCoordinates(UltimoIndice + 1),
+            VertexCoordinates(UltimoIndice + 2),
+            PInicial.X,
+            PInicial.Y,
+            PInicial.Z)
+
+    Dim Inverter As Boolean =
+        (DistFinal < DistInicio)
+
+    For i As Integer = 0 To VertexCount - 2
+
+        Dim Indice1 As Integer
+        Dim Indice2 As Integer
+
+        If Inverter Then
+
+            Indice1 = (VertexCount - 1 - i) * 3
+            Indice2 = (VertexCount - 2 - i) * 3
+
+        Else
+
+            Indice1 = i * 3
+            Indice2 = (i + 1) * 3
+
+        End If
+
+        Dim X1 As Double
+        Dim Y1 As Double
+        Dim Z1 As Double
+
+        Dim X2 As Double
+        Dim Y2 As Double
+        Dim Z2 As Double
+
+        If i = 0 Then
+
+            X1 = PInicial.X
+            Y1 = PInicial.Y
+            Z1 = PInicial.Z
+
+        Else
+
+            X1 = VertexCoordinates(Indice1)
+            Y1 = VertexCoordinates(Indice1 + 1)
+            Z1 = VertexCoordinates(Indice1 + 2)
+
+        End If
+
+        If i = VertexCount - 2 Then
+
+            X2 = PFinal.X
+            Y2 = PFinal.Y
+            Z2 = PFinal.Z
+
+        Else
+
+            X2 = VertexCoordinates(Indice2)
+            Y2 = VertexCoordinates(Indice2 + 1)
+            Z2 = VertexCoordinates(Indice2 + 2)
+
+        End If
+
+        WriteDXFLineCoordinates(
+            X1, Y1, Z1,
+            X2, Y2, Z2,
+            LayerName,
+            File)
+
+    Next
+
+End Sub
+
+
+Function Distancia3D(
+    X1 As Double,
+    Y1 As Double,
+    Z1 As Double,
+    X2 As Double,
+    Y2 As Double,
+    Z2 As Double) As Double
+
+    Dim DX As Double = X1 - X2
+    Dim DY As Double = Y1 - Y2
+    Dim DZ As Double = Z1 - Z2
+
+    Return Math.Sqrt(
+        DX * DX + DY * DY + DZ * DZ)
+
+End Function
+
+
+'=========================================================
+' POSICIONAMENTO DOS TEXTOS
+'=========================================================
+
+Sub InserirTextosNaParteInferior(
+    oFace As Inventor.Face,
+    File As StreamWriter,
+    ToleranciaMM As Double,
+    ByRef Aviso As String)
+
+    Const MARGEM_MM As Double = 3.0
+    Const ALTURA_TEXTO As Double = 3.55
+    Const ESPACAMENTO As Double = 5.0
+    Const PASSO_BUSCA As Double = 1.0
+
+    Dim Textos() As String = {
+        "Text Line 1",
+        "Text Line 2",
+        "Text Line 3",
+        "Text Line 4",
+        "Text Line 5"
+    }
+
+    Dim PoligonoExterno As List(Of Ponto2D) = Nothing
+
+    Dim PoligonosInternos As New List(Of List(Of Ponto2D))
+
+    '-----------------------------------------------------
+    ' CONSTRUIR OS POLIGONOS DOS CONTORNOS
+    '-----------------------------------------------------
+
+    For Each oEL As Inventor.EdgeLoop In oFace.EdgeLoops
+
+        Dim Poligono As List(Of Ponto2D) =
+            ConstruirPoligonoLoop(
+                oEL,
+                ToleranciaMM)
+
+        If Poligono Is Nothing OrElse Poligono.Count < 3 Then
+
+            Aviso =
+                "Textos nao inseridos: nao foi possivel " &
+                "reconstruir todos os contornos com seguranca."
+
+            Return
+
+        End If
+
+        If oEL.IsOuterEdgeLoop Then
+            PoligonoExterno = Poligono
+        Else
+            PoligonosInternos.Add(Poligono)
+        End If
+
+    Next
+
+    If PoligonoExterno Is Nothing Then
+
+        Aviso =
+            "Textos nao inseridos: contorno externo nao encontrado."
+
+        Return
+
+    End If
+
+    '-----------------------------------------------------
+    ' DIMENSOES DO BLOCO DE TEXTO
+    '-----------------------------------------------------
+
+    Dim MaiorComprimento As Integer = 0
+
+    For Each Texto As String In Textos
+
+        If Texto.Length > MaiorComprimento Then
+            MaiorComprimento = Texto.Length
+        End If
+
+    Next
+
+    Dim LarguraTexto As Double =
+        MaiorComprimento * ALTURA_TEXTO * 0.8
+
+    Dim AlturaBloco As Double =
+        (Textos.Length - 1) * ESPACAMENTO + ALTURA_TEXTO
+
+    '-----------------------------------------------------
+    ' LIMITES DO CONTORNO EXTERNO
+    '-----------------------------------------------------
+
+    Dim MinX As Double = Double.MaxValue
+    Dim MinY As Double = Double.MaxValue
+    Dim MaxX As Double = Double.MinValue
+    Dim MaxY As Double = Double.MinValue
+
+    For Each P As Ponto2D In PoligonoExterno
+
+        If P.X < MinX Then MinX = P.X
+        If P.Y < MinY Then MinY = P.Y
+        If P.X > MaxX Then MaxX = P.X
+        If P.Y > MaxY Then MaxY = P.Y
+
+    Next
+
+    '-----------------------------------------------------
+    ' BUSCA DA ESQUERDA PARA A DIREITA E DE BAIXO PARA CIMA
+    '-----------------------------------------------------
+
+    Dim Encontrou As Boolean = False
+
+    Dim MelhorX As Double = 0
+    Dim MelhorY As Double = 0
+
+    Dim Y As Double = MinY + MARGEM_MM
+
+    While Y + AlturaBloco + MARGEM_MM <= MaxY AndAlso
+          Not Encontrou
+
+        Dim X As Double = MinX + MARGEM_MM
+
+        While X + LarguraTexto + MARGEM_MM <= MaxX
+
+            If RetanguloValido(
+                X,
+                Y,
+                LarguraTexto,
+                AlturaBloco,
+                PoligonoExterno,
+                PoligonosInternos,
+                MARGEM_MM) Then
+
+                MelhorX = X
+                MelhorY = Y
+                Encontrou = True
+                Exit While
+
+            End If
+
+            X += PASSO_BUSCA
+
+        End While
+
+        Y += PASSO_BUSCA
+
+    End While
+
+    If Not Encontrou Then
+
+        Aviso =
+            "Textos nao inseridos: nao existe espaco " &
+            "suficiente na regiao inferior da peca."
+
+        Return
+
+    End If
+
+    '-----------------------------------------------------
+    ' INSERIR OS CINCO TEXTOS
+    ' LINHA 1 PROXIMA DA BORDA INFERIOR
+    '-----------------------------------------------------
+
+    For i As Integer = 0 To Textos.Length - 1
+
+        Dim PosY As Double =
+            MelhorY + i * ESPACAMENTO
+
+        DXFAddText(
+            File,
+            Textos(i),
+            MelhorX,
+            PosY)
+
+    Next
+
+End Sub
+
+
+'=========================================================
+' RECONSTRUIR POLIGONO DE UM EDGELOOP
+'=========================================================
+
+Function ConstruirPoligonoLoop(
+    oEL As Inventor.EdgeLoop,
+    ToleranciaMM As Double) As List(Of Ponto2D)
+
+    Dim Poligono As New List(Of Ponto2D)
+
+    For Each oEdge As Inventor.Edge In oEL.Edges
+
+        Dim PontosAresta As List(Of Ponto2D) =
+            ObterPontosAresta(
+                oEdge,
+                ToleranciaMM)
+
+        If PontosAresta Is Nothing OrElse
+           PontosAresta.Count < 2 Then
+
+            Return Nothing
+
+        End If
+
+        If Poligono.Count = 0 Then
+
+            For Each P As Ponto2D In PontosAresta
+                Poligono.Add(P)
+            Next
+
+        Else
+
+            Dim Ultimo As Ponto2D =
+                Poligono(Poligono.Count - 1)
+
+            Dim DistPrimeiro As Double =
+                Distancia2D(
+                    Ultimo.X,
+                    Ultimo.Y,
+                    PontosAresta(0).X,
+                    PontosAresta(0).Y)
+
+            Dim DistUltimo As Double =
+                Distancia2D(
+                    Ultimo.X,
+                    Ultimo.Y,
+                    PontosAresta(PontosAresta.Count - 1).X,
+                    PontosAresta(PontosAresta.Count - 1).Y)
+
+            If DistPrimeiro <= DistUltimo Then
+
+                For i As Integer = 1 To PontosAresta.Count - 1
+                    Poligono.Add(PontosAresta(i))
+                Next
+
+            Else
+
+                For i As Integer =
+                    PontosAresta.Count - 2 To 0 Step -1
+
+                    Poligono.Add(PontosAresta(i))
+
+                Next
+
+            End If
+
+        End If
+
+    Next
+
+    If Poligono.Count < 3 Then
+        Return Nothing
+    End If
+
+    If Distancia2D(
+        Poligono(0).X,
+        Poligono(0).Y,
+        Poligono(Poligono.Count - 1).X,
+        Poligono(Poligono.Count - 1).Y) < 0.001 Then
+
+        Poligono.RemoveAt(Poligono.Count - 1)
+
+    End If
+
+    If Poligono.Count < 3 Then
+        Return Nothing
+    End If
+
+    Return Poligono
+
+End Function
+
+
+'=========================================================
+' OBTER PONTOS DE UMA ARESTA
+'=========================================================
+
+Function ObterPontosAresta(
+    oEdge As Inventor.Edge,
+    ToleranciaMM As Double) As List(Of Ponto2D)
+
+    Dim VertexCount As Long = 0
+    Dim SegmentCount As Long = 0
+
+    Dim VertexCoordinates() As Double = {}
+    Dim VertexIndices() As Integer = {}
+
+    Dim ToleranciaCM As Double =
+        ToleranciaMM / 10.0
+
+    Try
+
+        oEdge.CalculateStrokes(
+            ToleranciaCM,
+            VertexCount,
+            SegmentCount,
+            VertexCoordinates,
+            VertexIndices)
+
+    Catch
+
+        Return Nothing
+
+    End Try
+
+    If VertexCount < 2 Then
+        Return Nothing
+    End If
+
+    If VertexCoordinates Is Nothing Then
+        Return Nothing
+    End If
+
+    If VertexCoordinates.Length < VertexCount * 3 Then
+        Return Nothing
+    End If
+
+    Dim Pontos As New List(Of Ponto2D)
+
+    For i As Integer = 0 To CInt(VertexCount) - 1
+
+        Dim Indice As Integer = i * 3
+
+        Dim X As Double =
+            VertexCoordinates(Indice) * 10.0
+
+        Dim Y As Double =
+            VertexCoordinates(Indice + 1) * 10.0
+
+        Pontos.Add(New Ponto2D(X, Y))
+
+    Next
+
+    Return Pontos
+
+End Function
+
+
+'=========================================================
+' VALIDACAO DO RETANGULO DO TEXTO
+'=========================================================
+
+Function RetanguloValido(
+    X As Double,
+    Y As Double,
+    Largura As Double,
+    Altura As Double,
+    Externo As List(Of Ponto2D),
+    Internos As List(Of List(Of Ponto2D)),
+    Margem As Double) As Boolean
+
+    Dim X2 As Double = X + Largura
+    Dim Y2 As Double = Y + Altura
+
+    Dim Cantos As New List(Of Ponto2D)
+
+    Cantos.Add(New Ponto2D(X, Y))
+    Cantos.Add(New Ponto2D(X2, Y))
+    Cantos.Add(New Ponto2D(X2, Y2))
+    Cantos.Add(New Ponto2D(X, Y2))
+
+    '-----------------------------------------------------
+    ' TODOS OS CANTOS DENTRO DO CONTORNO EXTERNO
+    '-----------------------------------------------------
+
+    For Each P As Ponto2D In Cantos
+
+        If Not PontoDentroPoligono(
+            P.X,
+            P.Y,
+            Externo) Then
+
+            Return False
+
+        End If
+
+    Next
+
+    If Not PontoDentroPoligono(
+        X + Largura / 2,
+        Y + Altura / 2,
+        Externo) Then
+
+        Return False
+
+    End If
+
+    '-----------------------------------------------------
+    ' VERTICES EXTERNOS NAO PODEM FICAR DENTRO DO TEXTO
+    '-----------------------------------------------------
+
+    For Each P As Ponto2D In Externo
+
+        If PontoDentroRetangulo(
+            P.X,
+            P.Y,
+            X, Y, X2, Y2) Then
+
+            Return False
+
+        End If
+
+    Next
+
+    '-----------------------------------------------------
+    ' DISTANCIA DO RETANGULO AO CONTORNO EXTERNO
+    '-----------------------------------------------------
+
+    If Not DistanciaRetanguloPoligonoValida(
+        X, Y, X2, Y2,
+        Externo,
+        Margem) Then
+
+        Return False
+
+    End If
+
+    '-----------------------------------------------------
+    ' CONTORNOS INTERNOS
+    '-----------------------------------------------------
+
+    For Each Interno As List(Of Ponto2D) In Internos
+
+        For Each P As Ponto2D In Cantos
+
+            If PontoDentroPoligono(
+                P.X,
+                P.Y,
+                Interno) Then
+
+                Return False
+
+            End If
+
+        Next
+
+        If PontoDentroPoligono(
+            X + Largura / 2,
+            Y + Altura / 2,
+            Interno) Then
+
+            Return False
+
+        End If
+
+        For Each P As Ponto2D In Interno
+
+            If PontoDentroRetangulo(
+                P.X,
+                P.Y,
+                X, Y, X2, Y2) Then
+
+                Return False
+
+            End If
+
+        Next
+
+        If Not DistanciaRetanguloPoligonoValida(
+            X, Y, X2, Y2,
+            Interno,
+            Margem) Then
+
+            Return False
+
+        End If
+
+    Next
+
+    Return True
+
+End Function
+
+
+'=========================================================
+' DISTANCIA ENTRE RETANGULO E POLIGONO
+'=========================================================
+
+Function DistanciaRetanguloPoligonoValida(
+    X1 As Double,
+    Y1 As Double,
+    X2 As Double,
+    Y2 As Double,
+    Poligono As List(Of Ponto2D),
+    Margem As Double) As Boolean
+
+    Dim RX(3) As Double
+    Dim RY(3) As Double
+
+    RX(0) = X1
+    RY(0) = Y1
+
+    RX(1) = X2
+    RY(1) = Y1
+
+    RX(2) = X2
+    RY(2) = Y2
+
+    RX(3) = X1
+    RY(3) = Y2
+
+    For i As Integer = 0 To 3
+
+        Dim ProximoR As Integer = (i + 1) Mod 4
+
+        For j As Integer = 0 To Poligono.Count - 1
+
+            Dim ProximoP As Integer =
+                (j + 1) Mod Poligono.Count
+
+            Dim Dist As Double =
+                DistanciaSegmentos(
+                    RX(i), RY(i),
+                    RX(ProximoR), RY(ProximoR),
+                    Poligono(j).X,
+                    Poligono(j).Y,
+                    Poligono(ProximoP).X,
+                    Poligono(ProximoP).Y)
+
+            If Dist < Margem Then
+                Return False
+            End If
+
+        Next
+
+    Next
+
+    Return True
+
+End Function
+
+
+'=========================================================
+' PONTO DENTRO DE POLIGONO
+'=========================================================
+
+Function PontoDentroPoligono(
+    X As Double,
+    Y As Double,
+    Poligono As List(Of Ponto2D)) As Boolean
+
+    Dim Dentro As Boolean = False
+
+    Dim j As Integer = Poligono.Count - 1
+
+    For i As Integer = 0 To Poligono.Count - 1
+
+        Dim Xi As Double = Poligono(i).X
+        Dim Yi As Double = Poligono(i).Y
+
+        Dim Xj As Double = Poligono(j).X
+        Dim Yj As Double = Poligono(j).Y
+
+        If ((Yi > Y) <> (Yj > Y)) Then
+
+            Dim IntersecaoX As Double =
+                (Xj - Xi) * (Y - Yi) /
+                (Yj - Yi) + Xi
+
+            If X < IntersecaoX Then
+                Dentro = Not Dentro
+            End If
+
+        End If
+
+        j = i
+
+    Next
+
+    Return Dentro
+
+End Function
+
+
+'=========================================================
+' PONTO DENTRO DO RETANGULO
+'=========================================================
+
+Function PontoDentroRetangulo(
+    X As Double,
+    Y As Double,
+    X1 As Double,
+    Y1 As Double,
+    X2 As Double,
+    Y2 As Double) As Boolean
+
+    Return X >= X1 AndAlso
+           X <= X2 AndAlso
+           Y >= Y1 AndAlso
+           Y <= Y2
+
+End Function
+
+
+'=========================================================
+' DISTANCIA ENTRE SEGMENTOS
+'=========================================================
+
+Function DistanciaSegmentos(
+    X1 As Double,
+    Y1 As Double,
+    X2 As Double,
+    Y2 As Double,
+    X3 As Double,
+    Y3 As Double,
+    X4 As Double,
+    Y4 As Double) As Double
+
+    If SegmentosIntersectam(
+        X1, Y1, X2, Y2,
+        X3, Y3, X4, Y4) Then
+
+        Return 0
+
+    End If
+
+    Dim D1 As Double =
+        DistanciaPontoSegmento(
+            X1, Y1, X3, Y3, X4, Y4)
+
+    Dim D2 As Double =
+        DistanciaPontoSegmento(
+            X2, Y2, X3, Y3, X4, Y4)
+
+    Dim D3 As Double =
+        DistanciaPontoSegmento(
+            X3, Y3, X1, Y1, X2, Y2)
+
+    Dim D4 As Double =
+        DistanciaPontoSegmento(
+            X4, Y4, X1, Y1, X2, Y2)
+
+    Return Math.Min(
+        Math.Min(D1, D2),
+        Math.Min(D3, D4))
+
+End Function
+
+
+'=========================================================
+' INTERSECAO DE SEGMENTOS
+'=========================================================
+
+Function SegmentosIntersectam(
+    X1 As Double,
+    Y1 As Double,
+    X2 As Double,
+    Y2 As Double,
+    X3 As Double,
+    Y3 As Double,
+    X4 As Double,
+    Y4 As Double) As Boolean
+
+    Dim D1 As Double =
+        Orientacao(X1, Y1, X2, Y2, X3, Y3)
+
+    Dim D2 As Double =
+        Orientacao(X1, Y1, X2, Y2, X4, Y4)
+
+    Dim D3 As Double =
+        Orientacao(X3, Y3, X4, Y4, X1, Y1)
+
+    Dim D4 As Double =
+        Orientacao(X3, Y3, X4, Y4, X2, Y2)
+
+    If ((D1 > 0 AndAlso D2 < 0) OrElse
+        (D1 < 0 AndAlso D2 > 0)) AndAlso
+       ((D3 > 0 AndAlso D4 < 0) OrElse
+        (D3 < 0 AndAlso D4 > 0)) Then
+
+        Return True
+
+    End If
+
+    If Math.Abs(D1) < 0.0000001 AndAlso
+       PontoNoSegmento(X3, Y3, X1, Y1, X2, Y2) Then
+        Return True
+    End If
+
+    If Math.Abs(D2) < 0.0000001 AndAlso
+       PontoNoSegmento(X4, Y4, X1, Y1, X2, Y2) Then
+        Return True
+    End If
+
+    If Math.Abs(D3) < 0.0000001 AndAlso
+       PontoNoSegmento(X1, Y1, X3, Y3, X4, Y4) Then
+        Return True
+    End If
+
+    If Math.Abs(D4) < 0.0000001 AndAlso
+       PontoNoSegmento(X2, Y2, X3, Y3, X4, Y4) Then
+        Return True
+    End If
+
+    Return False
+
+End Function
+
+
+Function Orientacao(
+    X1 As Double,
+    Y1 As Double,
+    X2 As Double,
+    Y2 As Double,
+    X3 As Double,
+    Y3 As Double) As Double
+
+    Return (X2 - X1) * (Y3 - Y1) -
+           (Y2 - Y1) * (X3 - X1)
+
+End Function
+
+
+Function PontoNoSegmento(
+    X As Double,
+    Y As Double,
+    X1 As Double,
+    Y1 As Double,
+    X2 As Double,
+    Y2 As Double) As Boolean
+
+    Return X >= Math.Min(X1, X2) - 0.0000001 AndAlso
+           X <= Math.Max(X1, X2) + 0.0000001 AndAlso
+           Y >= Math.Min(Y1, Y2) - 0.0000001 AndAlso
+           Y <= Math.Max(Y1, Y2) + 0.0000001
+
+End Function
+
+
+'=========================================================
+' DISTANCIA PONTO-SEGMENTO
+'=========================================================
+
+Function DistanciaPontoSegmento(
+    X As Double,
+    Y As Double,
+    X1 As Double,
+    Y1 As Double,
+    X2 As Double,
+    Y2 As Double) As Double
+
+    Dim DX As Double = X2 - X1
+    Dim DY As Double = Y2 - Y1
+
+    Dim Comprimento2 As Double =
+        DX * DX + DY * DY
+
+    If Comprimento2 = 0 Then
+
+        Return Distancia2D(
+            X, Y, X1, Y1)
+
+    End If
+
+    Dim T As Double =
+        ((X - X1) * DX + (Y - Y1) * DY) /
+        Comprimento2
+
+    T = Math.Max(0, Math.Min(1, T))
+
+    Dim PX As Double = X1 + T * DX
+    Dim PY As Double = Y1 + T * DY
+
+    Return Distancia2D(
+        X, Y, PX, PY)
+
+End Function
+
+
+Function Distancia2D(
+    X1 As Double,
+    Y1 As Double,
+    X2 As Double,
+    Y2 As Double) As Double
+
+    Dim DX As Double = X1 - X2
+    Dim DY As Double = Y1 - Y2
+
+    Return Math.Sqrt(DX * DX + DY * DY)
+
+End Function
+
+
+'=========================================================
+' CABECALHO DXF
+'=========================================================
+
+Sub DXFHeader(File As System.IO.StreamWriter)
+
+    File.WriteLine("0")
+    File.WriteLine("SECTION")
+    File.WriteLine("2")
+    File.WriteLine("HEADER")
+
+    File.WriteLine("9")
+    File.WriteLine("$INSUNITS")
+    File.WriteLine("70")
+    File.WriteLine("4")
+
+    File.WriteLine("0")
+    File.WriteLine("ENDSEC")
+
+    File.WriteLine("0")
+    File.WriteLine("SECTION")
+    File.WriteLine("2")
+    File.WriteLine("TABLES")
+
+End Sub
+
+
+'=========================================================
+' LAYERS
+'=========================================================
+
+Sub DXFCreateLayers(File As System.IO.StreamWriter)
+
+    File.WriteLine("0")
+    File.WriteLine("TABLE")
+    File.WriteLine("2")
+    File.WriteLine("LAYER")
+    File.WriteLine("70")
+    File.WriteLine("3")
+
+    DXFAddLayer(File, "CUT_OUTER", 1)
+    DXFAddLayer(File, "CUT_INNER", 3)
+    DXFAddLayer(File, "TEXT", 7)
+
+    File.WriteLine("0")
+    File.WriteLine("ENDTAB")
+
+    File.WriteLine("0")
+    File.WriteLine("ENDSEC")
+
+    File.WriteLine("0")
+    File.WriteLine("SECTION")
+    File.WriteLine("2")
+    File.WriteLine("ENTITIES")
+
+End Sub
+
+
+Sub DXFAddLayer(
+    File As System.IO.StreamWriter,
+    LayerName As String,
+    LayerColor As Integer)
+
+    File.WriteLine("0")
+    File.WriteLine("LAYER")
+    File.WriteLine("100")
+    File.WriteLine("AcDbSymbolTableRecord")
+    File.WriteLine("100")
+    File.WriteLine("AcDbLayerTableRecord")
+    File.WriteLine("2")
+    File.WriteLine(LayerName)
+    File.WriteLine("70")
+    File.WriteLine("0")
+    File.WriteLine("62")
+    File.WriteLine(LayerColor)
+    File.WriteLine("6")
+    File.WriteLine("CONTINUOUS")
+
+End Sub
+
+
+'=========================================================
+' LINHAS
+'=========================================================
+
+Sub WriteDXFLine(
+    oEdge As Inventor.Edge,
+    LayerName As String,
+    File As System.IO.StreamWriter)
+
+    Dim oStart As Inventor.Point =
+        oEdge.StartVertex.Point
+
+    Dim oStop As Inventor.Point =
+        oEdge.StopVertex.Point
+
+    WriteDXFLineCoordinates(
+        oStart.X, oStart.Y, oStart.Z,
+        oStop.X, oStop.Y, oStop.Z,
+        LayerName,
+        File)
+
+End Sub
+
+
+Sub WriteDXFLineCoordinates(
+    X1 As Double,
+    Y1 As Double,
+    Z1 As Double,
+    X2 As Double,
+    Y2 As Double,
+    Z2 As Double,
+    LayerName As String,
+    File As System.IO.StreamWriter)
+
+    File.WriteLine("0")
+    File.WriteLine("LINE")
+    File.WriteLine("8")
+    File.WriteLine(LayerName)
+
+    File.WriteLine("10")
+    File.WriteLine(DXFNumber(X1 * 10))
+
+    File.WriteLine("20")
+    File.WriteLine(DXFNumber(Y1 * 10))
+
+    File.WriteLine("30")
+    File.WriteLine("0")
+
+    File.WriteLine("11")
+    File.WriteLine(DXFNumber(X2 * 10))
+
+    File.WriteLine("21")
+    File.WriteLine(DXFNumber(Y2 * 10))
+
+    File.WriteLine("31")
+    File.WriteLine("0")
+
+End Sub
+
+
+'=========================================================
+' ARCOS
+'=========================================================
+
+Sub WriteDXFArc(
+    oEdge As Inventor.Edge,
+    LayerName As String,
+    File As System.IO.StreamWriter)
+
+    Dim oArc As Inventor.Arc3d =
+        CType(oEdge.Geometry, Inventor.Arc3d)
+
+    Dim C As Inventor.Point =
+        oArc.Center
+
+    Dim A1 As Double =
+        Math.Atan2(
+            oArc.StartPoint.Y - C.Y,
+            oArc.StartPoint.X - C.X) * 180 / Math.PI
+
+    Dim A2 As Double =
+        Math.Atan2(
+            oArc.EndPoint.Y - C.Y,
+            oArc.EndPoint.X - C.X) * 180 / Math.PI
+
+    If oArc.Normal.Z < 0 Then
+
+        Dim T As Double = A1
+        A1 = A2
+        A2 = T
+
+    End If
+
+    A1 = NormalizeAngle(A1)
+    A2 = NormalizeAngle(A2)
+
+    File.WriteLine("0")
+    File.WriteLine("ARC")
+    File.WriteLine("8")
+    File.WriteLine(LayerName)
+
+    File.WriteLine("10")
+    File.WriteLine(DXFNumber(C.X * 10))
+
+    File.WriteLine("20")
+    File.WriteLine(DXFNumber(C.Y * 10))
+
+    File.WriteLine("30")
+    File.WriteLine("0")
+
+    File.WriteLine("40")
+    File.WriteLine(DXFNumber(oArc.Radius * 10))
+
+    File.WriteLine("50")
+    File.WriteLine(DXFNumber(A1))
+
+    File.WriteLine("51")
+    File.WriteLine(DXFNumber(A2))
+
+End Sub
+
+
+'=========================================================
+' CIRCULOS
+'=========================================================
+
+Sub WriteDXFCircle(
+    oEdge As Inventor.Edge,
+    LayerName As String,
+    File As System.IO.StreamWriter)
+
+    Dim oCircle As Inventor.Circle =
+        CType(oEdge.Geometry, Inventor.Circle)
+
+    File.WriteLine("0")
+    File.WriteLine("CIRCLE")
+    File.WriteLine("8")
+    File.WriteLine(LayerName)
+
+    File.WriteLine("10")
+    File.WriteLine(DXFNumber(oCircle.Center.X * 10))
+
+    File.WriteLine("20")
+    File.WriteLine(DXFNumber(oCircle.Center.Y * 10))
+
+    File.WriteLine("30")
+    File.WriteLine("0")
+
+    File.WriteLine("40")
+    File.WriteLine(DXFNumber(oCircle.Radius * 10))
+
+End Sub
+
+
+'=========================================================
+' TEXTOS
+'=========================================================
+
+Sub DXFAddText(
+    File As System.IO.StreamWriter,
+    TextToAdd As String,
+    PosX As Double,
+    PosY As Double)
+
+    File.WriteLine("0")
+    File.WriteLine("TEXT")
+    File.WriteLine("8")
+    File.WriteLine("TEXT")
+
+    File.WriteLine("10")
+    File.WriteLine(DXFNumber(PosX))
+
+    File.WriteLine("20")
+    File.WriteLine(DXFNumber(PosY))
+
+    File.WriteLine("30")
+    File.WriteLine("0")
+
+    File.WriteLine("40")
+    File.WriteLine("3.55")
+
+    File.WriteLine("1")
+    File.WriteLine(TextToAdd)
+
+End Sub
+
+
+'=========================================================
+' FUNCOES AUXILIARES
+'=========================================================
+
+Function NormalizeAngle(Angle As Double) As Double
+
+    While Angle < 0
+        Angle += 360
+    End While
+
+    While Angle >= 360
+        Angle -= 360
+    End While
+
+    Return Angle
+
+End Function
+
+
+Function DXFNumber(Value As Double) As String
+
+    Return Value.ToString(
+        "0.################",
+        CultureInfo.InvariantCulture)
+
+End Function
+
+
+'=========================================================
+' FINALIZACAO DXF
+'=========================================================
+
+Sub DXFFooter(File As System.IO.StreamWriter)
+
+    File.WriteLine("0")
+    File.WriteLine("ENDSEC")
+
+    File.WriteLine("0")
+    File.WriteLine("EOF")
+
+End Sub
